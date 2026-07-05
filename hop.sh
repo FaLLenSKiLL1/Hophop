@@ -1,139 +1,191 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
+### ===== CONFIG =====
+CONFIG_DIR="/usr/local/etc/xray"
+CONFIG="$CONFIG_DIR/config.json"
+DB="/etc/xray/users.json"
+SHORTID_FILE="/etc/xray/shortid"
+PRIVKEY_FILE="/etc/xray/private.key"
+PUBKEY_FILE="/etc/xray/public.key"
+XRAY_BIN="$(command -v xray || echo /usr/local/bin/xray)"
+SERVER_IP=""
+PORT=""
+DEST="www.microsoft.com:443"
+
+### ===== COLORS =====
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-echo -e "${GREEN}=== Автоматическая настройка Xray + VLESS+Reality ===${NC}"
+trap 'echo -e "${RED}Ошибка на строке $LINENO${NC}"' ERR
 
-if [ "$EUID" -ne 0 ]; then
-  echo -e "${RED}Запустите с root (sudo).${NC}"
-  exit 1
+mkdir -p "$CONFIG_DIR"
+mkdir -p /etc/xray
+
+apt update -y >/dev/null 2>&1
+apt install -y curl jq openssl qrencode uuid-runtime >/dev/null 2>&1
+
+### ===== INSTALL XRAY =====
+if ! command -v xray >/dev/null; then
+  echo -e "${YELLOW}Installing Xray...${NC}"
+  bash <(curl -fsSL https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh) install
 fi
 
-# Генерация случайного порта
-while true; do
-  PORT=$((RANDOM % 10001 + 30000))
-  if ! ss -tulpn | grep -q ":$PORT "; then
-    break
+XRAY_BIN="$(command -v xray || echo /usr/local/bin/xray)"
+
+### ===== INIT SERVER =====
+init_server() {
+
+  SERVER_IP=$(curl -s ifconfig.me || hostname -I | awk '{print $1}')
+
+  if [[ ! -f "$PORT_FILE" ]]; then
+    PORT=$(shuf -i 20000-50000 -n 1)
   fi
-done
-echo -e "${YELLOW}Порт: $PORT${NC}"
 
-# IP сервера
-SERVER_IP=$(curl -s ifconfig.me)
-[ -z "$SERVER_IP" ] && SERVER_IP=$(hostname -I | awk '{print $1}')
+  # ensure DB
+  [[ -f "$DB" ]] || echo '{}' > "$DB"
 
-# Установка зависимостей
-apt update -y &>/dev/null || true
-apt install -y curl wget uuid-runtime jq openssl &>/dev/null || true
+  # generate keys once
+  if [[ ! -f "$PRIVKEY_FILE" ]]; then
+    KEYS=$($XRAY_BIN x25519)
+    echo "$KEYS" | awk '/Private/ {print $3}' > "$PRIVKEY_FILE"
+    echo "$KEYS" | awk '/Public/ {print $3}' > "$PUBKEY_FILE"
+    openssl rand -hex 8 > "$SHORTID_FILE"
+  fi
 
-# Проверка и установка Xray (принудительно переустановим, если не работает)
-if ! command -v xray &>/dev/null; then
-  echo -e "${GREEN}Устанавливаю Xray...${NC}"
-  bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install
-else
-  echo -e "${GREEN}Xray уже установлен.${NC}"
-fi
+  # systemd
+  cat > /etc/systemd/system/xray.service <<EOF
+[Unit]
+Description=Xray Reality VPN
+After=network.target
 
-# Проверяем, что xray работает
-if ! /usr/local/bin/xray x25519 &>/dev/null; then
-  echo -e "${RED}Xray не работает. Переустанавливаю...${NC}"
-  bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install
-fi
+[Service]
+ExecStart=$XRAY_BIN run -config $CONFIG
+Restart=always
+LimitNOFILE=100000
 
-# Генерация ключей (ОДИН ВЫЗОВ!)
-KEY_PAIR=$(/usr/local/bin/xray x25519)
-PRIVATE_KEY=$(echo "$KEY_PAIR" | head -1 | awk '{print $3}')
-PUBLIC_KEY=$(echo "$KEY_PAIR" | tail -1 | awk '{print $3}')
-
-UUID=$(cat /proc/sys/kernel/random/uuid)
-SHORT_ID=$(openssl rand -hex 8)
-
-# Создание конфига
-CONFIG_FILE="/usr/local/etc/xray/config.json"
-cat > $CONFIG_FILE <<EOF
-{
-  "inbounds": [
-    {
-      "port": $PORT,
-      "protocol": "vless",
-      "settings": {
-        "clients": [
-          {
-            "id": "$UUID",
-            "flow": "xtls-rprx-vision"
-          }
-        ],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "reality",
-        "realitySettings": {
-          "dest": "www.microsoft.com:443",
-          "serverNames": ["www.microsoft.com"],
-          "privateKey": "$PRIVATE_KEY",
-          "shortIds": ["$SHORT_ID"]
-        }
-      }
-    }
-  ],
-  "outbounds": [
-    {
-      "protocol": "freedom",
-      "tag": "direct"
-    }
-  ]
-}
+[Install]
+WantedBy=multi-user.target
 EOF
 
-# Проверка конфига
-if /usr/local/bin/xray run -test -config $CONFIG_FILE &>/dev/null; then
-  echo -e "${GREEN}Конфигурация верна.${NC}"
-else
-  echo -e "${RED}Ошибка в конфиге. Вывод:${NC}"
-  /usr/local/bin/xray run -test -config $CONFIG_FILE
-  exit 1
+  systemctl daemon-reload
+  systemctl enable xray >/dev/null 2>&1
+}
+
+### ===== BUILD CONFIG =====
+build_config() {
+
+  USERS=$(jq -c '[to_entries[] | {id:.value.uuid, flow:"xtls-rprx-vision"}]' "$DB")
+
+  cat > "$CONFIG" <<EOF
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [{
+    "port": $PORT,
+    "protocol": "vless",
+    "settings": {
+      "clients": $USERS,
+      "decryption": "none"
+    },
+    "streamSettings": {
+      "network": "tcp",
+      "security": "reality",
+      "realitySettings": {
+        "dest": "$DEST",
+        "serverNames": ["www.microsoft.com"],
+        "privateKey": "$(cat $PRIVKEY_FILE)",
+        "shortIds": ["$(cat $SHORTID_FILE)"]
+      }
+    }
+  }],
+  "outbounds": [{ "protocol": "freedom" }]
+}
+EOF
+}
+
+### ===== RESTART =====
+restart_xray() {
+  $XRAY_BIN run -test -config "$CONFIG"
+  systemctl restart xray
+}
+
+### ===== ADD USER =====
+add_user() {
+  name="$1"
+  uuid=$($XRAY_BIN uuid)
+
+  tmp=$(mktemp)
+  jq --arg n "$name" --arg u "$uuid" '. + {($n): {uuid:$u}}' "$DB" > "$tmp"
+  mv "$tmp" "$DB"
+
+  rebuild
+  show_user "$name"
+}
+
+### ===== DEL USER =====
+del_user() {
+  name="$1"
+  tmp=$(mktemp)
+  jq "del(.\"$name\")" "$DB" > "$tmp"
+  mv "$tmp" "$DB"
+
+  rebuild
+}
+
+### ===== LIST USERS =====
+list_users() {
+  jq -r 'keys[]' "$DB"
+}
+
+### ===== SHOW USER =====
+show_user() {
+  name="$1"
+
+  uuid=$(jq -r --arg n "$name" '.[$n].uuid' "$DB")
+  pub=$(cat "$PUBKEY_FILE")
+  sid=$(cat "$SHORTID_FILE")
+
+  PORT=$(grep '"port"' "$CONFIG" | head -1 | grep -o '[0-9]\+')
+
+  link="vless://${uuid}@${SERVER_IP}:${PORT}?security=reality&flow=xtls-rprx-vision&sni=www.microsoft.com&fp=chrome&pbk=${pub}&sid=${sid}&type=tcp#${name}"
+
+  echo -e "${GREEN}$link${NC}"
+  echo "$link" | qrencode -t ANSIUTF8
+}
+
+### ===== REBUILD =====
+rebuild() {
+  build_config
+  restart_xray
+}
+
+### ===== INIT FLOW =====
+if [[ ! -f "$CONFIG" ]]; then
+  init_server
+  build_config
+  systemctl start xray
 fi
 
-# Открытие порта в фаерволе
-if command -v ufw &>/dev/null; then
-  ufw allow $PORT/tcp &>/dev/null
-  echo -e "${GREEN}Порт $PORT открыт в UFW.${NC}"
-elif command -v firewall-cmd &>/dev/null; then
-  firewall-cmd --permanent --add-port=$PORT/tcp &>/dev/null
-  firewall-cmd --reload &>/dev/null
-  echo -e "${GREEN}Порт $PORT открыт в firewalld.${NC}"
-fi
+SERVER_IP=$(curl -s ifconfig.me || hostname -I | awk '{print $1}')
+PORT=$(grep '"port"' "$CONFIG" | head -1 | grep -o '[0-9]\+')
 
-# Перезапуск Xray
-systemctl restart xray
-systemctl enable xray &>/dev/null
+### ===== CLI =====
+cmd="${1:-}"
 
-if systemctl is-active --quiet xray; then
-  echo -e "${GREEN}Xray успешно запущен!${NC}"
-else
-  echo -e "${RED}Xray не запустился. Логи:${NC}"
-  journalctl -u xray -n 20 --no-pager
-  exit 1
-fi
-
-# Вывод параметров
-VLESS_LINK="vless://$UUID@$SERVER_IP:$PORT?flow=xtls-rprx-vision&encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=$PUBLIC_KEY&sid=$SHORT_ID&type=tcp&headerType=none#Happ_Server"
-
-echo -e "\n${GREEN}=================================================="
-echo -e "Настройка завершена! Порт: $PORT"
-echo -e "${YELLOW}Ссылка для импорта в Happ (скопируйте):${NC}"
-echo -e "${GREEN}$VLESS_LINK${NC}"
-echo -e "\n${YELLOW}Или введите вручную:${NC}"
-echo -e "  Адрес:     $SERVER_IP"
-echo -e "  Порт:      $PORT"
-echo -e "  UUID:      $UUID"
-echo -e "  Flow:      xtls-rprx-vision"
-echo -e "  PublicKey: $PUBLIC_KEY"
-echo -e "  ShortId:   $SHORT_ID"
-echo -e "  SNI:       www.microsoft.com"
-echo -e "${GREEN}==================================================${NC}"
+case "$cmd" in
+  add) add_user "$2" ;;
+  del) del_user "$2" ;;
+  list) list_users ;;
+  show) show_user "$2" ;;
+  rebuild) rebuild ;;
+  *)
+    echo "Usage:"
+    echo "  vpn add name"
+    echo "  vpn del name"
+    echo "  vpn list"
+    echo "  vpn show name"
+    echo "  vpn rebuild"
+    ;;
+esac
