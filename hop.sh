@@ -27,13 +27,21 @@ SERVER_IP=$(curl -s ifconfig.me)
 [ -z "$SERVER_IP" ] && SERVER_IP=$(hostname -I | awk '{print $1}')
 
 # Установка зависимостей
-apt update -y &>/dev/null
-apt install -y curl wget uuid-runtime jq openssl &>/dev/null
+apt update -y &>/dev/null || true
+apt install -y curl wget uuid-runtime jq openssl &>/dev/null || true
 
-# Установка Xray
+# Проверка и установка Xray (принудительно переустановим, если не работает)
 if ! command -v xray &>/dev/null; then
   echo -e "${GREEN}Устанавливаю Xray...${NC}"
-  bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install &>/dev/null
+  bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install
+else
+  echo -e "${GREEN}Xray уже установлен.${NC}"
+fi
+
+# Проверяем, что xray работает
+if ! /usr/local/bin/xray x25519 &>/dev/null; then
+  echo -e "${RED}Xray не работает. Переустанавливаю...${NC}"
+  bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install
 fi
 
 # Генерация ключей (ОДИН ВЫЗОВ!)
@@ -44,7 +52,7 @@ PUBLIC_KEY=$(echo "$KEY_PAIR" | tail -1 | awk '{print $3}')
 UUID=$(cat /proc/sys/kernel/random/uuid)
 SHORT_ID=$(openssl rand -hex 8)
 
-# Создание конфига (переменные подставляются)
+# Создание конфига
 CONFIG_FILE="/usr/local/etc/xray/config.json"
 cat > $CONFIG_FILE <<EOF
 {
