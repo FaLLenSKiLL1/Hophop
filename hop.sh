@@ -6,23 +6,23 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-echo -e "${GREEN}=== Установка Xray + VLESS+Reality на случайный порт ===${NC}"
+echo -e "${GREEN}=== Автоматическая настройка Xray + VLESS+Reality ===${NC}"
 
 if [ "$EUID" -ne 0 ]; then
-  echo -e "${RED}Запустите с правами root (sudo).${NC}"
+  echo -e "${RED}Запустите с root (sudo).${NC}"
   exit 1
 fi
 
-# Генерация случайного свободного порта от 30000 до 40000
+# Генерация случайного порта
 while true; do
   PORT=$((RANDOM % 10001 + 30000))
   if ! ss -tulpn | grep -q ":$PORT "; then
     break
   fi
 done
-echo -e "${YELLOW}Выбран порт: $PORT${NC}"
+echo -e "${YELLOW}Порт: $PORT${NC}"
 
-# Определяем внешний IP
+# IP сервера
 SERVER_IP=$(curl -s ifconfig.me)
 [ -z "$SERVER_IP" ] && SERVER_IP=$(hostname -I | awk '{print $1}')
 
@@ -30,24 +30,21 @@ SERVER_IP=$(curl -s ifconfig.me)
 apt update -y &>/dev/null
 apt install -y curl wget uuid-runtime jq openssl &>/dev/null
 
-# Установка Xray (если не установлен)
+# Установка Xray
 if ! command -v xray &>/dev/null; then
-  echo -e "${GREEN}Устанавливаем Xray-core...${NC}"
+  echo -e "${GREEN}Устанавливаю Xray...${NC}"
   bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install &>/dev/null
 fi
 
-# Генерация UUID
+# Генерация ключей (ОДИН ВЫЗОВ!)
+KEY_PAIR=$(/usr/local/bin/xray x25519)
+PRIVATE_KEY=$(echo "$KEY_PAIR" | head -1 | awk '{print $3}')
+PUBLIC_KEY=$(echo "$KEY_PAIR" | tail -1 | awk '{print $3}')
+
 UUID=$(cat /proc/sys/kernel/random/uuid)
-
-# Генерация ключей Reality (один вызов, сохраняем вывод)
-KEY_OUTPUT=$(/usr/local/bin/xray x25519)
-PRIVATE_KEY=$(echo "$KEY_OUTPUT" | head -1 | awk '{print $3}')
-PUBLIC_KEY=$(echo "$KEY_OUTPUT" | tail -1 | awk '{print $3}')
-
-# Генерация ShortId
 SHORT_ID=$(openssl rand -hex 8)
 
-# Создание конфига
+# Создание конфига (переменные подставляются)
 CONFIG_FILE="/usr/local/etc/xray/config.json"
 cat > $CONFIG_FILE <<EOF
 {
@@ -85,11 +82,11 @@ cat > $CONFIG_FILE <<EOF
 }
 EOF
 
-echo -e "${GREEN}Конфигурация записана в $CONFIG_FILE${NC}"
-
-# Проверка синтаксиса конфига
-if ! /usr/local/bin/xray run -test -config $CONFIG_FILE &>/dev/null; then
-  echo -e "${RED}Ошибка в конфиге. Проверьте синтаксис.${NC}"
+# Проверка конфига
+if /usr/local/bin/xray run -test -config $CONFIG_FILE &>/dev/null; then
+  echo -e "${GREEN}Конфигурация верна.${NC}"
+else
+  echo -e "${RED}Ошибка в конфиге. Вывод:${NC}"
   /usr/local/bin/xray run -test -config $CONFIG_FILE
   exit 1
 fi
@@ -97,33 +94,33 @@ fi
 # Открытие порта в фаерволе
 if command -v ufw &>/dev/null; then
   ufw allow $PORT/tcp &>/dev/null
-  echo -e "${GREEN}Порт $PORT открыт в UFW${NC}"
+  echo -e "${GREEN}Порт $PORT открыт в UFW.${NC}"
 elif command -v firewall-cmd &>/dev/null; then
   firewall-cmd --permanent --add-port=$PORT/tcp &>/dev/null
   firewall-cmd --reload &>/dev/null
-  echo -e "${GREEN}Порт $PORT открыт в firewalld${NC}"
+  echo -e "${GREEN}Порт $PORT открыт в firewalld.${NC}"
 fi
 
 # Перезапуск Xray
 systemctl restart xray
 systemctl enable xray &>/dev/null
 
-# Проверка статуса
 if systemctl is-active --quiet xray; then
-  echo -e "${GREEN}Xray успешно запущен на порту $PORT${NC}"
+  echo -e "${GREEN}Xray успешно запущен!${NC}"
 else
-  echo -e "${RED}Не удалось запустить Xray. Проверьте логи: journalctl -u xray -n 20${NC}"
+  echo -e "${RED}Xray не запустился. Логи:${NC}"
+  journalctl -u xray -n 20 --no-pager
   exit 1
 fi
 
-# Генерация vless-ссылки
-VLESS_LINK="vless://$UUID@$SERVER_IP:$PORT?flow=xtls-rprx-vision&encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=$PUBLIC_KEY&sid=$SHORT_ID&type=tcp&headerType=none#Happ_Server_$PORT"
+# Вывод параметров
+VLESS_LINK="vless://$UUID@$SERVER_IP:$PORT?flow=xtls-rprx-vision&encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=$PUBLIC_KEY&sid=$SHORT_ID&type=tcp&headerType=none#Happ_Server"
 
-echo -e "\n${GREEN}==================================================${NC}"
-echo -e "${GREEN}Настройка завершена! Порт: $PORT${NC}"
-echo -e "${YELLOW}Ссылка для импорта (скопируйте целиком):${NC}"
+echo -e "\n${GREEN}=================================================="
+echo -e "Настройка завершена! Порт: $PORT"
+echo -e "${YELLOW}Ссылка для импорта в Happ (скопируйте):${NC}"
 echo -e "${GREEN}$VLESS_LINK${NC}"
-echo -e "\n${YELLOW}Или введите параметры вручную:${NC}"
+echo -e "\n${YELLOW}Или введите вручную:${NC}"
 echo -e "  Адрес:     $SERVER_IP"
 echo -e "  Порт:      $PORT"
 echo -e "  UUID:      $UUID"
